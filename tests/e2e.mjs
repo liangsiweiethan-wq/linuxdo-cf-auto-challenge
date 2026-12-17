@@ -472,6 +472,90 @@ await withContext(async (ctx) => {
   check('S17 spoofed frame message ignored (no modal from it)', r.modal === true && r.phase === 'challenging', JSON.stringify(r));
 });
 
+// ---------- S18: 手动关闭后冷却期内不再自动弹 ----------
+await withContext(async (ctx) => {
+  await ctx.route('https://linux.do/**', async (route) => {
+    const u = new URL(route.request().url());
+    if (u.pathname === '/challenge') return route.fulfill({ ...CHALLENGE_403, body: CHALLENGE_HTML });
+    if (u.pathname === '/api/foo') return route.fulfill({ status: 403, headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }, body: 'x' });
+    return route.fulfill({ status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: NORMAL_HTML });
+  });
+  const page = await ctx.newPage();
+  await page.addInitScript({ content: script });
+  await page.goto('https://linux.do/', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1500);
+  const opened = await page.evaluate(() => !!document.getElementById('bld-cf-modal-host'));
+  // 模拟用户点关闭（shadow root 里的关闭按钮）
+  await page.evaluate(() => {
+    const host = document.getElementById('bld-cf-modal-host');
+    const btn = host && host.shadowRoot.querySelector('.bld-modal__actions .bld-modal__close:last-child');
+    if (btn) btn.click();
+  });
+  await page.waitForTimeout(800);
+  const closed = await page.evaluate(() => !document.getElementById('bld-cf-modal-host'));
+  // 站点轮询再次带回 challenge 响应
+  await page.evaluate(() => fetch('/api/foo').catch(() => {}));
+  await page.waitForTimeout(1500);
+  const reopened = await page.evaluate(() => !!document.getElementById('bld-cf-modal-host'));
+  check('S18 manual close sets cooldown (no instant reopen)', opened === true && closed === true && reopened === false,
+    JSON.stringify({ opened, closed, reopened }));
+});
+
+// ---------- S19: Discourse 源站自己的 403/429 不触发弹窗 ----------
+await withContext(async (ctx) => {
+  await ctx.route('https://linux.do/**', async (route) => {
+    const u = new URL(route.request().url());
+    if (u.pathname === '/challenge') return route.fulfill({ ...CHALLENGE_403, body: CHALLENGE_HTML });
+    if (u.pathname === '/api/forbidden') {
+      return route.fulfill({
+        status: 403,
+        headers: { 'content-type': 'text/html', 'x-discourse-route': 'topics/show' },
+        body: '<html><body>你无权访问该主题</body></html>'
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+      body: '<html><head><title>热门话题</title></head><body><script>fetch("/api/forbidden").catch(()=>{});</script></body></html>'
+    });
+  });
+  const page = await ctx.newPage();
+  await page.addInitScript({ content: script });
+  await page.goto('https://linux.do/', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(2500);
+  const modal = await page.evaluate(() => !!document.getElementById('bld-cf-modal-host'));
+  check('S19 discourse-origin 403 does not open modal', modal === false, String(modal));
+});
+
+// ---------- S20: 别的标签页过盾后，本页挂起的待弹请求作废 ----------
+await withContext(async (ctx) => {
+  await ctx.route('https://linux.do/**', async (route) => {
+    const u = new URL(route.request().url());
+    if (u.pathname === '/challenge') return route.fulfill({ ...CHALLENGE_403, body: CHALLENGE_HTML });
+    return route.fulfill({ status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: '<html><head><title>热门话题</title></head><body>ok</body></html>' });
+  });
+  const page = await ctx.newPage();
+  await page.addInitScript({ content: script });
+  await page.goto('https://linux.do/', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(500);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    new BroadcastChannel('bld_cf_challenge_sync').postMessage({ type: 'CF_CHALLENGE_NEEDED' });
+  });
+  await page.waitForTimeout(800);
+  await page.evaluate(() => {
+    new BroadcastChannel('bld_cf_challenge_sync').postMessage({ type: 'CF_CHALLENGE_CLEARED' });
+  });
+  await page.waitForTimeout(800);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(800);
+  const modal = await page.evaluate(() => !!document.getElementById('bld-cf-modal-host'));
+  check('S20 pending open cleared by cross-tab CLEARED', modal === false, String(modal));
+});
+
 await browser.close();
 const failed = results.filter((r) => !r[1]).length;
 console.log('TOTAL ' + results.length + ' FAILED ' + failed);

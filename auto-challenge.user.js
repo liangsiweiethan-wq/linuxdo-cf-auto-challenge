@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO 自动过盾（Cloudflare 挑战检测与小窗验证）
 // @namespace    https://linux.do/
-// @version      1.4.1
+// @version      1.4.2
 // @description  监听全站请求的 cf-mitigated=challenge 响应标头并弹出同源 /challenge 小窗过盾；以 /challenge 实时响应状态与标头为权威判据，兼容 403 托管挑战、404 原站页内嵌 Turnstile 与随机 class 新版挑战页，带刷新防循环、草稿保护和顶层全页盾被动等待模式。
 // @author       LINUX DO
 // @match        https://linux.do/*
@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.4.1';
+  const VERSION = '1.4.2';
 
   // ----------------------------------------------------------------------- //
   // 站点范围：linux.do 及其子站（connect/cdk/credit.linux.do…）
@@ -55,6 +55,12 @@
   const TOP_LEVEL_WATCH_MS = 2000;    // 顶层挑战页轮询间隔
   const STALL_MS = 90000;             // 小窗停留多久后提示用户介入
   const CLEAR_CONFIRM_COUNT = 2;      // 连续多少次 clear 才收尾（防 404 抖动误判）
+  const FRAME_BUSY_FALLBACK_MS = 6000;   // iframe 迟迟不 load 时强制释放 frameBusy
+  const FRAME_REFRESH_TIMEOUT_MS = 8000; // 刷新小窗后 frameBusy 的兜底解锁时间
+  const HEALTHY_DISMISS_MS = 12000;      // 小窗停留多久且主文档已正常就收起
+  const FRAME_REFRESH_MIN_GAP_MS = 2500; // 两次刷新小窗之间的最小间隔
+  const DISMISS_COOLDOWN_MS = 60000;     // 用户手动关掉小窗后多久内不再自动弹
+  const BROADCAST_THROTTLE_MS = 3000;    // 跨标签页广播的最小间隔
 
   const RELOAD_GUARD_KEY = 'bld_cf_reload_at';
 
@@ -72,17 +78,10 @@
           if (navEntries && navEntries[0] && typeof navEntries[0].responseStatus === 'number') {
             status = navEntries[0].responseStatus;
           }
-          const active = !!window._cf_chl_opt
-            || !!document.querySelector(
-              '#challenge-stage, #challenge-running, #challenge-form, .cf-turnstile, ' +
-              'iframe[src*="challenges.cloudflare.com"], script[src*="/cdn-cgi/challenge-platform/"]'
-            );
-          const mitigated = status === 429 || status === 403 || active;
           window.parent.postMessage({
             __bldCfFrame: true,
             version: VERSION,
-            status,
-            mitigated
+            status
           }, location.origin);
         } catch (_) {}
       };
@@ -105,6 +104,10 @@
     frameReport: null,        // { status, at, gen } —— iframe 自报的导航状态，仅当 probe 缺失时兜底
     probeBackoffMs: 0,        // 429 后指数退避，避免自己把 /challenge 打到限流
     pendingOpen: null,        // 后台标签页里挂起的弹窗原因，切回前台再开
+    dismissedAt: 0,           // 用户手动关掉小窗的时间，冷却期内不再自动弹
+    lastBroadcastAt: 0,
+    frameReportIgnoreUntil: 0, // 刚刷新小窗后的一小段窗口内，忽略旧文档迟到的上报
+    prevHtmlOverflow: '',
     frameBusy: false,
     frameBusyTimer: null,
     consecutiveClear: 0,
@@ -138,10 +141,7 @@
         if (v == null) continue;
         if (k === 'class') el.className = v;
         else if (k === 'html') el.innerHTML = v;
-        else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
         else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
-        else if (k === 'dataset') { for (const d in v) el.dataset[d] = v[d]; }
-        else if (v === false) continue;
         else el.setAttribute(k, v);
       }
     }
@@ -176,7 +176,6 @@
 @media (prefers-reduced-motion: reduce) {
   .bld-modal__container, .bld-modal__backdrop { animation-duration: 0.01ms !important; }
 }
-html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
 .bld-modal {
   pointer-events: none;
   display: flex;
@@ -373,9 +372,13 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       if (msg.type === 'CF_CHALLENGE_NEEDED' && !state.topLevelChallenge) {
         // 后台标签页不抢弹窗，等用户切回来再开。
         requestOpen('broadcast');
-      } else if (msg.type === 'CF_CHALLENGE_CLEARED' && modalEl) {
-        setStatus('其它标签页已完成验证，正在刷新…');
-        closeChallengeModal('verified');
+      } else if (msg.type === 'CF_CHALLENGE_CLEARED') {
+        // 别的标签页已过盾：本页挂起的待弹请求一并作废，避免切回前台再弹一次。
+        state.pendingOpen = null;
+        if (modalEl) {
+          setStatus('其它标签页已完成验证，正在刷新…');
+          closeChallengeModal('verified');
+        }
       }
     };
   } catch (_) {}
@@ -383,19 +386,25 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
   // 统一的“请求打开小窗”入口：后台标签页只记下原因，切回前台再真正打开，
   // 避免隐藏标签页里创建 iframe、发探测、抢用户注意力。
   function requestOpen(source) {
+    const src = source || 'hook';
     if (state.topLevelChallenge || modalEl) return;
+    // 用户刚手动关掉小窗：冷却期内不再自动弹，避免站点轮询持续触发“关了又弹”。
+    if (src !== 'debug' && state.dismissedAt
+        && Date.now() - state.dismissedAt < DISMISS_COOLDOWN_MS) return;
     if (document.hidden) {
-      state.pendingOpen = source || 'hook';
+      state.pendingOpen = src;
       return;
     }
-    openChallengeModal(source);
+    openChallengeModal(src);
   }
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || !state.pendingOpen) return;
     const source = state.pendingOpen;
     state.pendingOpen = null;
-    if (!modalEl && !state.topLevelChallenge) openChallengeModal(source);
+    if (modalEl || state.topLevelChallenge) return;
+    if (state.dismissedAt && Date.now() - state.dismissedAt < DISMISS_COOLDOWN_MS) return;
+    openChallengeModal(source);
   });
 
   // ----------------------------------------------------------------------- //
@@ -433,6 +442,8 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     state.frameReport = null;
     state.probe = null;
     state.pendingOpen = null;
+    if (reason === 'dismiss') state.dismissedAt = Date.now();
+    else if (reason === 'verified' || reason === 'skip') state.dismissedAt = 0;
 
     if (modalEl) {
       const modal = modalEl;
@@ -453,6 +464,9 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       hostEl = null;
       shadowRoot = null;
       document.documentElement.classList.remove('bld-modal-open');
+      document.documentElement.style.overflow = state.prevHtmlOverflow || '';
+      state.prevHtmlOverflow = '';
+      try { delete document.documentElement.dataset.bldCfModal; } catch (_) {}
       document.removeEventListener('keydown', onModalKey, true);
     }
 
@@ -499,20 +513,22 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
   // gen 是会话代号：关闭/重开弹窗时 +1，旧会话的响应回来直接丢弃。
   let probeSeq = 0;
   let probeGen = 0;
-  let probeInFlight = null;
+  let probeInFlight = null;   // { gen, promise }
 
   function probeGap() {
     return Math.max(PROBE_INTERVAL_MS, state.probeBackoffMs || 0);
   }
 
   function probeChallengeEndpoint(force) {
-    if (probeInFlight) return probeInFlight;
+    // 同一会话的在途请求复用；上一会话遗留的在途请求不再复用，另起一次。
+    if (probeInFlight && probeInFlight.gen === probeGen) return probeInFlight.promise;
     const now = Date.now();
-    if (!force && state.probe && now - state.probe.at < probeGap()) {
+    if (!force && state.probe && state.probe.gen === probeGen && now - state.probe.at < probeGap()) {
       return Promise.resolve(state.probe);
     }
     const gen = probeGen;
-    probeInFlight = (async () => {
+    const entry = { gen, promise: null };
+    entry.promise = (async () => {
       const ctl = typeof AbortController === 'function' ? new AbortController() : null;
       const timer = ctl ? setTimeout(() => { try { ctl.abort(); } catch (_) {} }, PROBE_TIMEOUT_MS) : null;
       let result;
@@ -547,10 +563,11 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
           state.sawChallenge = true;
         }
       }
-      probeInFlight = null;
+      if (probeInFlight === entry) probeInFlight = null;
       return result;
     })();
-    return probeInFlight;
+    probeInFlight = entry;
+    return entry.promise;
   }
 
   // 读 iframe 里实际渲染出的 DOM（同源，可直接读）。
@@ -654,7 +671,7 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     }
     if (probe.status === 0) {
       // 探测被挂起：当前文档明显已是正常页面时，别让小窗挡着阅读。
-      if (state.openedAt && now - state.openedAt > 12000 && currentDocumentLooksHealthy()) {
+      if (state.openedAt && now - state.openedAt > HEALTHY_DISMISS_MS && currentDocumentLooksHealthy()) {
         closeChallengeModal('dismiss');
         return;
       }
@@ -662,12 +679,20 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       return;
     }
     if (probe.clear) {
+      // 小窗还在加载（frameBusy）或读不到文档时先等它落定：Discourse 的 404
+      // 是整套 Ember 应用页，load 常超过一个轮询周期，这时候刷小窗只会白刷一次
+      // 并浪费 3 次刷新额度。
+      const frameState = readChallengeFrameState();
+      if (state.frameBusy || frameState.unknown) {
+        setStatus('正在加载验证页…');
+        return;
+      }
       // 探测说已放行，但小窗里还挂着旧挑战页（或还压着未完成的 Turnstile）：
       // 先把小窗自己刷一次让它拿到 404/成功页，再判定；最多刷 3 次。
       if (frameStillChallenging()) {
         // 小窗里还挂着挑战页就只刷小窗、不计数；不清零已有计数，避免
         // “探测说放行、小窗还旧”来回抖动时计数永远归零。
-        if (state.frameRefreshes < 3 && now - state.lastFrameRefreshAt > 2500) {
+        if (state.frameRefreshes < 3 && now - state.lastFrameRefreshAt > FRAME_REFRESH_MIN_GAP_MS) {
           setStatus('验证已通过，正在刷新小窗确认…');
           refreshChallengeFrame();
         } else {
@@ -696,8 +721,12 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     // 主文档自己已经正常（标题/内容正常、无挑战节点、导航 200）却持续
     // 探到 challenge，多半是 /challenge 被 Cloudflare 限流（429）而不是真的被拦。
     // 小窗挂得太久就收起，别挡住正常阅读。
-    if (state.openedAt && now - state.openedAt > 12000 && currentDocumentLooksHealthy()
-        && probe.status === 429) {
+    // 429（限流）或 403 且响应头不是 challenge（cf-mitigated: blocked 之类）
+    // 都不是“挑战仍在”，主文档又已正常，就该收起小窗。
+    const notAChallenge = probe.status === 429
+      || (probe.status === 403 && String(probe.mitigated || '').indexOf('challenge') === -1);
+    if (state.openedAt && now - state.openedAt > HEALTHY_DISMISS_MS && currentDocumentLooksHealthy()
+        && notAChallenge) {
       closeChallengeModal('dismiss');
       setPhase('passed');
       showTransientNotice('本页已可正常使用，已收起验证小窗');
@@ -725,9 +754,10 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     state.probe = null;
     state.frameReport = null;
     frameGen += 1;
+    state.frameReportIgnoreUntil = Date.now() + 1500;
     state.frameRefreshes += 1;
     state.lastFrameRefreshAt = Date.now();
-    setFrameBusyTimer(8000);
+    setFrameBusyTimer(FRAME_REFRESH_TIMEOUT_MS);
     probeChallengeEndpoint(true);
     try {
       if (frameEl.contentWindow) {
@@ -758,7 +788,13 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
   function openChallengeModal(source) {
     if (modalEl) return;
     if (!document.body) {
-      document.addEventListener('DOMContentLoaded', () => openChallengeModal(source), { once: true });
+      document.addEventListener('DOMContentLoaded', () => {
+        // 推迟到 DOMContentLoaded 后要重新检查：这期间可能已经变成顶层全页盾，
+        // 或者标签页被切到后台。
+        if (state.topLevelChallenge) return;
+        if (document.hidden) { state.pendingOpen = source || 'hook'; return; }
+        openChallengeModal(source);
+      }, { once: true });
       return;
     }
 
@@ -786,28 +822,38 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
 
     statusEl = h('span', { class: 'bld-modal__status' }, '检测中…');
 
-    const openGen = frameGen;
     frameEl = h('iframe', {
       src: location.origin + '/challenge',
       referrerpolicy: 'origin',
       title: 'Cloudflare 验证'
     });
+    // 同一个 iframe 元素会在刷新时反复触发 load，所以这里不绑定打开时的代号，
+    // 只绑定“本次 load 之后的 frameGen”，刷新后旧的那次 settle 自动作废。
     frameEl.addEventListener('load', () => {
-      if (frameGen !== openGen) return;
+      if (!frameEl) return;
       state.frameBusy = false;
       clearFrameBusyTimer();
+      const gen = frameGen;
       // 挑战挂件是加载完才由 JS 画出来的，load 当下就判会把正在渲染的盾误判成没盾。
-      setTimeout(() => { if (frameGen === openGen) evaluateChallengeFrame(); }, FRAME_LOAD_SETTLE_MS);
+      setTimeout(() => {
+        if (gen !== frameGen || !modalEl) return;
+        // 网络层失败不会触发 error，只触发 load；读不到文档就当加载失败提示用户。
+        const st = readChallengeFrameState();
+        if (st.unknown) {
+          setStatus('验证页加载失败，点刷新重试');
+          return;
+        }
+        evaluateChallengeFrame();
+      }, FRAME_LOAD_SETTLE_MS);
     });
     frameEl.addEventListener('error', () => {
-      if (frameGen !== openGen) return;
       state.frameBusy = false;
       clearFrameBusyTimer();
       setStatus('小窗加载失败，点刷新重试');
     });
     // iframe 的 load 在某些情况下不触发（被 CSP/扩展拦掉），不能让它把
     // frameBusy 永远钉在 true 上，否则探测和判定都停摆。
-    setFrameBusyTimer(6000);
+    setFrameBusyTimer(FRAME_BUSY_FALLBACK_MS);
 
     backdropEl = h('div', {
       class: 'bld-modal__backdrop',
@@ -824,10 +870,7 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
         'aria-label': 'Cloudflare 验证'
       },
         h('div', { class: 'bld-modal__header' },
-          h('h2', { class: 'bld-modal__title' },
-            h('span', { class: 'bld-modal__title-text' }, 'Cloudflare 验证'),
-            statusEl
-          ),
+          h('h2', { class: 'bld-modal__title' }, 'Cloudflare 验证', statusEl),
           h('div', { class: 'bld-modal__actions' },
             h('button', {
               class: 'bld-modal__close bld-modal__refresh',
@@ -865,6 +908,9 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     shadowRoot.appendChild(modalEl);
     document.body.appendChild(hostEl);
     document.documentElement.classList.add('bld-modal-open');
+    // shadow root 里的样式管不到 <html>，滚动锁只能在宿主元素上设。
+    state.prevHtmlOverflow = document.documentElement.style.overflow;
+    document.documentElement.style.overflow = 'hidden';
     document.addEventListener('keydown', onModalKey, true);
     requestAnimationFrame(() => {
       if (modalEl) modalEl.classList.add('is-visible');
@@ -885,6 +931,8 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
   window.addEventListener('message', (ev) => {
     if (ev.origin !== location.origin) return;
     if (!frameEl || ev.source !== frameEl.contentWindow) return;
+    // 刷新小窗后旧文档在卸载前可能还有一条迟到上报，短窗口内一律忽略。
+    if (Date.now() < state.frameReportIgnoreUntil) return;
     const data = ev.data;
     if (!data || !data.__bldCfFrame) return;
     if (data.version !== VERSION) return;
@@ -906,6 +954,10 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       return;
     }
     requestOpen(source);
+    // 站点轮询会连续带回 challenge 响应，广播做节流，避免刷屏。
+    const now = Date.now();
+    if (now - state.lastBroadcastAt < BROADCAST_THROTTLE_MS) return;
+    state.lastBroadcastAt = now;
     try {
       if (challengeChannel) challengeChannel.postMessage({ type: 'CF_CHALLENGE_NEEDED' });
     } catch (_) {}
@@ -920,7 +972,9 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     }
   }
 
-  function inspectResponseForChallenge(url, status, mitigatedHeader, contentType) {
+  // discourseOrigin = 响应带 x-discourse-route / x-discourse-username 等源站标头，
+  // 说明这是 Discourse 自己回的 403/429（比如无权限路由），不是 Cloudflare 拦截页。
+  function inspectResponseForChallenge(url, status, mitigatedHeader, contentType, discourseOrigin) {
     let reqUrl = '';
     try {
       const u = new URL(url || location.href, location.origin);
@@ -933,8 +987,9 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     const mitigated = String(mitigatedHeader || '').toLowerCase();
     const hasMitigatedChallenge = mitigated.indexOf('challenge') !== -1;
 
-    // 过盾小窗自己的 /challenge 请求：转给小窗状态处理器，不触发新弹窗。
-    // 这条路径同样带 seq / gen，和主动探测共用“连续两次 clear”的计数逻辑。
+    // 页面自己发往 /challenge 的请求（站点脚本、其它扩展）：记录成一次探测结果，
+    // 不触发新弹窗。iframe 导航不经过父窗口的 fetch/XHR 钩子，那一路由 iframe
+    // 的 postMessage 上报覆盖。这条路径同样带 seq / gen，共用 clear 计数逻辑。
     if (isChallengeUrl(reqUrl)) {
       if (typeof status === 'number' && status > 0) {
         state.probe = {
@@ -951,9 +1006,12 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       return;
     }
 
-    // 其它接口：cf-mitigated=challenge，或网页格式（text/html）的 403 / 429 拦截页。
+    // 其它接口：响应头带 cf-mitigated=challenge 才算 Cloudflare 挑战。
+    // text/html 的 403 / 429 只作兜底，且必须不是 Discourse 源站自己回的
+    // （源站 403/429 是业务错误，弹窗后探到 404 两次 clear 会把整页刷掉）。
     const isHtml = /text\/html/i.test(contentType || '');
-    const isCfBlocked = hasMitigatedChallenge || (isHtml && (status === 403 || status === 429));
+    const isCfBlocked = hasMitigatedChallenge
+      || (!discourseOrigin && isHtml && (status === 403 || status === 429));
     if (isCfBlocked) triggerChallengeNeeded('fetch');
   }
 
@@ -1020,6 +1078,8 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
   function watchTopLevelChallenge() {
     if (state.topLevelWatchTimer) clearInterval(state.topLevelWatchTimer);
     state.topLevelWatchTimer = setInterval(async () => {
+      // 后台标签页不探测，切回前台下一拍会自然补上。
+      if (document.hidden) return;
       if (!state.topLevelChallenge) {
         clearInterval(state.topLevelWatchTimer);
         state.topLevelWatchTimer = null;
@@ -1048,7 +1108,7 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
         state.lastClearSeq = probe.seq;
         state.consecutiveClear += 1;
       }
-      if (state.consecutiveClear < 2) return;
+      if (state.consecutiveClear < CLEAR_CONFIRM_COUNT) return;
       if (!successText && !state.topLevelSuccessAt && Date.now() - state.topLevelStartedAt < 8000) return;
       state.topLevelChallenge = false;
       clearInterval(state.topLevelWatchTimer);
@@ -1070,11 +1130,10 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     if (window[HOOK_FLAG]) return;
     window[HOOK_FLAG] = true;
 
-    // 1. Hook window.fetch
-    const rawFetchRef = window.fetch;
-    if (typeof rawFetchRef === 'function') {
+    // 1. Hook window.fetch（复用探测用的原始 fetch 引用，别存两份）
+    if (typeof rawFetch === 'function') {
       window.fetch = async function (...args) {
-        const resp = await rawFetchRef.apply(this, args);
+        const resp = await rawFetch.apply(this, args);
         try {
           const reqUrl = (resp && resp.url)
             || (typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url))
@@ -1082,7 +1141,8 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
           const get = (name) => (resp && resp.headers && typeof resp.headers.get === 'function')
             ? resp.headers.get(name)
             : '';
-          inspectResponseForChallenge(reqUrl, resp ? resp.status : 0, get('cf-mitigated'), get('content-type'));
+          const discourseOrigin = !!(get('x-discourse-route') || get('x-discourse-username'));
+          inspectResponseForChallenge(reqUrl, resp ? resp.status : 0, get('cf-mitigated'), get('content-type'), discourseOrigin);
         } catch (_) {}
         return resp;
       };
@@ -1105,11 +1165,14 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
             if (this.readyState !== 4) return;
             try {
               const reqUrl = this.responseURL || this.__bldReqUrl || '';
+              const discourseOrigin = !!(this.getResponseHeader('x-discourse-route')
+                || this.getResponseHeader('x-discourse-username'));
               inspectResponseForChallenge(
                 reqUrl,
                 this.status,
                 this.getResponseHeader('cf-mitigated') || '',
-                this.getResponseHeader('content-type') || ''
+                this.getResponseHeader('content-type') || '',
+                discourseOrigin
               );
             } catch (_) {}
           });
@@ -1137,7 +1200,7 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
         phase: state.phase,
         topLevelChallenge: state.topLevelChallenge,
         sawChallenge: state.sawChallenge,
-        probe: state.probe,
+        probe: state.probe ? { ...state.probe } : null,
         modalOpen: !!modalEl,
         hooksInstalled: state.hooksInstalled
       })

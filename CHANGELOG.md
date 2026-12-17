@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.4.2
+
+第二轮审阅（Kimi）修复：
+
+- 手动关闭小窗（Esc / 黑纱 / ×）后进入 60 秒冷却，期间 fetch / XHR / 广播触发的自动弹窗一律忽略，站点轮询不会造成“关了又弹”。
+- 只有响应头带 `cf-mitigated: challenge` 才当作 Cloudflare 挑战；`text/html` 的 403 / 429 兜底排除带 `x-discourse-route` / `x-discourse-username` 的 Discourse 源站响应，业务 403 不再误弹并刷新整页。
+- 放行判定前先看小窗状态：iframe 还在加载（`frameBusy`）或读不到文档时不再白刷一次小窗，改为显示「正在加载验证页…」。
+- 跨标签页收到 `CF_CHALLENGE_CLEARED` 时清掉本页挂起的待弹请求，切回前台不会再弹一次。
+- 探测在途请求带会话代号：关闭后快速重开时另起一次探测，不再复用上一会话的在途请求导致最长 7 秒停在“正在检测验证状态…”。
+- `state()` 返回 `probe` 的副本，页面脚本改返回值不再影响内部状态。
+- 滚动锁改到 `documentElement.style.overflow`（原先写在 shadow root 的 `html.bld-modal-open` 规则永远匹配不到 `<html>`）。
+- iframe 加载失败提示补上：`load` 后仍读不到文档就显示「验证页加载失败，点刷新重试」。
+- 顶层监控跳过后台标签页；`CLEAR_CONFIRM_COUNT` 与各处超时值全部收进顶部常量块；`cf-mitigated: blocked` 这类非挑战 403 在主文档已正常时也会收起小窗。
+- 广播节流（3 秒一次）；刷新小窗后 1.5 秒内忽略旧文档迟到的 `postMessage`。
+- 清理死代码：`h()` 未用的 style/dataset 分支、重复的 fetch 引用、iframe 上报里父窗口不读的 `mitigated` 字段、无用的 `bld-modal__title-text` 包装；关闭弹窗时清除 `data-bld-cf-modal` 标记。
+- 测试从 28 项扩到 31 项，新增：手动关闭冷却期、Discourse 源站 403 不弹窗、跨标签 CLEARED 清挂起请求。
+
 ## 1.4.1
 
 审阅后修复（GLM 审阅 findings）：
