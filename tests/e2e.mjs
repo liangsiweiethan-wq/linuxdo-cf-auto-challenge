@@ -73,8 +73,8 @@ await withContext(async (ctx) => {
   check('S1 script mark matches @version', ds.bldCfScript === VERSION, JSON.stringify(ds));
   check('S1 hook ready', ds.bldCfHook === 'ready', JSON.stringify(ds));
   check('S1 modal opened on cf-mitigated 403', await page.evaluate(() => !!document.getElementById('bld-cf-modal-host')));
-  // 放行需要连续两次 clear 确认，等够两轮探测间隔
-  for (let i = 0; i < 12 && pageLoads < 2; i++) await page.waitForTimeout(1000);
+  // 放行需要连续两次独立的 clear 响应确认，每轮间隔 4 秒，最多等 25 秒
+  for (let i = 0; i < 25 && pageLoads < 2; i++) await page.waitForTimeout(1000);
   check('S1 reload happened after /challenge 404', pageLoads >= 2, 'pageLoads=' + pageLoads + ' hits=' + challengeHits);
 });
 
@@ -365,6 +365,111 @@ await withContext(async (ctx) => {
   }));
   check('S13 turnstile iframe on normal page is not a top-level shield', !r.ds.bldCfTopLevel, JSON.stringify({ top: r.ds.bldCfTopLevel || '-', modal: r.modal }));
   check('S13 api challenge still opens modal', r.modal === true, String(r.modal));
+});
+
+// ---------- S14: 单次 clear 响应只计一次，不重复计数 ----------
+await withContext(async (ctx) => {
+  let hits = 0;
+  let pageLoads = 0;
+  await ctx.route('https://linux.do/**', async (route) => {
+    const u = new URL(route.request().url());
+    if (u.pathname === '/challenge') {
+      hits++;
+      if (hits === 1) {
+        return route.fulfill({ ...CHALLENGE_403, body: CHALLENGE_HTML });
+      }
+      if (hits === 2) {
+        return route.fulfill({ status: 404, headers: { 'content-type': 'text/html' }, body: CLEARED_404_HTML });
+      }
+      // 之后的探测全部挂起（超时后 abort），不再产生新的 clear 响应
+      return new Promise(() => {});
+    }
+    if (u.pathname === '/api/foo') return route.fulfill({ status: 403, headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }, body: 'x' });
+    pageLoads++;
+    return route.fulfill({ status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: NORMAL_HTML });
+  });
+  const page = await ctx.newPage();
+  await page.addInitScript({ content: script });
+  await page.goto('https://linux.do/', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(9000);
+  const r = await page.evaluate(() => ({
+    modal: !!document.getElementById('bld-cf-modal-host'),
+    phase: document.documentElement.dataset.bldCfPhase
+  }));
+  check('S14 single clear response does not trigger reload', pageLoads === 1 && r.phase === 'challenging', 'pageLoads=' + pageLoads + ' hits=' + hits + ' ' + JSON.stringify(r));
+});
+
+// ---------- S15: 后台标签页的 fetch 触发也不弹窗，切回前台才弹 ----------
+await withContext(async (ctx) => {
+  await ctx.route('https://linux.do/**', async (route) => {
+    const u = new URL(route.request().url());
+    if (u.pathname === '/challenge') return route.fulfill({ ...CHALLENGE_403, body: CHALLENGE_HTML });
+    if (u.pathname === '/api/foo') return route.fulfill({ status: 403, headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }, body: 'x' });
+    return route.fulfill({ status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: '<html><head><title>热门话题</title></head><body>ok</body></html>' });
+  });
+  const page = await ctx.newPage();
+  await page.addInitScript({ content: script });
+  await page.goto('https://linux.do/', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(500);
+  await page.evaluate(async () => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    await fetch('/api/foo').catch(() => {});
+  });
+  await page.waitForTimeout(800);
+  const hiddenModal = await page.evaluate(() => !!document.getElementById('bld-cf-modal-host'));
+  check('S15 hidden tab fetch hook does not pop modal', hiddenModal === false, String(hiddenModal));
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(800);
+  const shownModal = await page.evaluate(() => !!document.getElementById('bld-cf-modal-host'));
+  check('S15 modal opens after tab becomes visible', shownModal === true, String(shownModal));
+});
+
+// ---------- S16: 重复注入只初始化一次，不产生重复弹窗 ----------
+await withContext(async (ctx) => {
+  await ctx.route('https://linux.do/**', async (route) => {
+    const u = new URL(route.request().url());
+    if (u.pathname === '/challenge') return route.fulfill({ ...CHALLENGE_403, body: CHALLENGE_HTML });
+    if (u.pathname === '/api/foo') return route.fulfill({ status: 403, headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }, body: 'x' });
+    return route.fulfill({ status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: NORMAL_HTML });
+  });
+  const page = await ctx.newPage();
+  await page.addInitScript({ content: script });
+  await page.addInitScript({ content: script }); // 同一页面注入两次
+  await page.goto('https://linux.do/', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(3000);
+  const r = await page.evaluate(() => ({
+    hosts: document.querySelectorAll('#bld-cf-modal-host').length,
+    loaded: window.__bldCfLoaded,
+    version: window.__bldCf && window.__bldCf.version
+  }));
+  check('S16 double injection keeps a single modal', r.hosts === 1 && r.loaded === VERSION, JSON.stringify(r));
+});
+
+// ---------- S17: 同源其它窗口伪造 __bldCfFrame 消息被忽略 ----------
+await withContext(async (ctx) => {
+  await ctx.route('https://linux.do/**', async (route) => {
+    const u = new URL(route.request().url());
+    if (u.pathname === '/challenge') return route.fulfill({ ...CHALLENGE_403, body: CHALLENGE_HTML });
+    if (u.pathname === '/api/foo') return route.fulfill({ status: 403, headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }, body: 'x' });
+    return route.fulfill({ status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: NORMAL_HTML });
+  });
+  const page = await ctx.newPage();
+  await page.addInitScript({ content: script });
+  await page.goto('https://linux.do/', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(800);
+  await page.evaluate(() => {
+    // 同源页面脚本自己发一条“已放行”消息，source 不是小窗 iframe
+    window.postMessage({ __bldCfFrame: true, version: '0', status: 404, mitigated: false }, location.origin);
+  });
+  await page.waitForTimeout(800);
+  const r = await page.evaluate(() => ({
+    modal: !!document.getElementById('bld-cf-modal-host'),
+    phase: document.documentElement.dataset.bldCfPhase
+  }));
+  check('S17 spoofed frame message ignored (no modal from it)', r.modal === true && r.phase === 'challenging', JSON.stringify(r));
 });
 
 await browser.close();

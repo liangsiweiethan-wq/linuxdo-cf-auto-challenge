@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO 自动过盾（Cloudflare 挑战检测与小窗验证）
 // @namespace    https://linux.do/
-// @version      1.4.0
+// @version      1.4.1
 // @description  监听全站请求的 cf-mitigated=challenge 响应标头并弹出同源 /challenge 小窗过盾；以 /challenge 实时响应状态与标头为权威判据，兼容 403 托管挑战、404 原站页内嵌 Turnstile 与随机 class 新版挑战页，带刷新防循环、草稿保护和顶层全页盾被动等待模式。
 // @author       LINUX DO
 // @match        https://linux.do/*
@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.4.0';
+  const VERSION = '1.4.1';
 
   // ----------------------------------------------------------------------- //
   // 站点范围：linux.do 及其子站（connect/cdk/credit.linux.do…）
@@ -23,6 +23,11 @@
     return LINUXDO_HOST_RE.test(String(hostname || ''));
   }
   if (!isLinuxDoHost(location.hostname)) return;
+
+  // 整个脚本只初始化一次：重复注入时第二次直接退出，避免出现两份状态机、
+  // 重复的 BroadcastChannel / message / visibilitychange 监听和同 ID 的弹窗。
+  if (window.__bldCfLoaded) return;
+  window.__bldCfLoaded = VERSION;
 
   // DOM 可见的运行标记：油猴的脚本世界与页面主世界隔离，dataset 是唯一跨世界可观测信号。
   // document-start 时 documentElement 可能还不存在，只能在解析出根节点时补写。
@@ -96,14 +101,14 @@
     phase: 'idle',            // idle | challenging | passed | stalled
     openedAt: 0,
     sawChallenge: false,
-    probe: null,              // { clear, status, mitigated, at } —— 只由真实响应写入
-    frameReport: null,        // { status, at } —— iframe 自报的导航状态，仅当 probe 缺失时傅底
-    probePending: false,
-    probeBackoffMs: 0,       // 429 后指数退避，避免自己把 /challenge 打到限流
-    pendingBroadcastOpen: false,
+    probe: null,              // { clear, status, mitigated, at, seq, gen } —— 只由真实响应写入
+    frameReport: null,        // { status, at, gen } —— iframe 自报的导航状态，仅当 probe 缺失时兜底
+    probeBackoffMs: 0,        // 429 后指数退避，避免自己把 /challenge 打到限流
+    pendingOpen: null,        // 后台标签页里挂起的弹窗原因，切回前台再开
     frameBusy: false,
-    frameLoadedAt: 0,
+    frameBusyTimer: null,
     consecutiveClear: 0,
+    lastClearSeq: 0,          // 已计入 consecutiveClear 的探测序号，防止同一次结果被数两次
     frameRefreshes: 0,
     lastFrameRefreshAt: 0,
     topLevelStartedAt: 0,
@@ -367,19 +372,30 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       if (!msg || !msg.type) return;
       if (msg.type === 'CF_CHALLENGE_NEEDED' && !state.topLevelChallenge) {
         // 后台标签页不抢弹窗，等用户切回来再开。
-        if (document.hidden) state.pendingBroadcastOpen = true;
-        else openChallengeModal('broadcast');
+        requestOpen('broadcast');
       } else if (msg.type === 'CF_CHALLENGE_CLEARED' && modalEl) {
         setStatus('其它标签页已完成验证，正在刷新…');
-        closeChallengeModal(true);
+        closeChallengeModal('verified');
       }
     };
   } catch (_) {}
 
+  // 统一的“请求打开小窗”入口：后台标签页只记下原因，切回前台再真正打开，
+  // 避免隐藏标签页里创建 iframe、发探测、抢用户注意力。
+  function requestOpen(source) {
+    if (state.topLevelChallenge || modalEl) return;
+    if (document.hidden) {
+      state.pendingOpen = source || 'hook';
+      return;
+    }
+    openChallengeModal(source);
+  }
+
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden || !state.pendingBroadcastOpen) return;
-    state.pendingBroadcastOpen = false;
-    if (!modalEl && !state.topLevelChallenge) openChallengeModal('broadcast');
+    if (document.hidden || !state.pendingOpen) return;
+    const source = state.pendingOpen;
+    state.pendingOpen = null;
+    if (!modalEl && !state.topLevelChallenge) openChallengeModal(source);
   });
 
   // ----------------------------------------------------------------------- //
@@ -399,14 +415,24 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     location.reload();
   }
 
-  function closeChallengeModal(reload) {
+  // reason: 'verified' 过盾确认通过 | 'skip' 用户点“强制跳过” | 'dismiss' 关闭/自动收起
+  function closeChallengeModal(reason) {
+    if (reason === true) reason = 'verified';
+    if (reason === false || reason == null) reason = 'dismiss';
     if (checkTimer) {
       clearInterval(checkTimer);
       checkTimer = null;
     }
+    clearFrameBusyTimer();
     frameEl = null;
+    frameGen += 1;
+    probeGen += 1;             // 让旧会话还在飞的探测结果作废
     state.frameBusy = false;
     state.consecutiveClear = 0;
+    state.lastClearSeq = 0;
+    state.frameReport = null;
+    state.probe = null;
+    state.pendingOpen = null;
 
     if (modalEl) {
       const modal = modalEl;
@@ -430,16 +456,19 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       document.removeEventListener('keydown', onModalKey, true);
     }
 
-    if (reload) {
-      try {
-        if (challengeChannel) challengeChannel.postMessage({ type: 'CF_CHALLENGE_CLEARED' });
-      } catch (_) {}
+    if (reason === 'verified' || reason === 'skip') {
+      // 只有“确实过盾”或用户主动要求刷新才广播已清除；普通关闭不传播状态。
+      if (reason === 'verified') {
+        try {
+          if (challengeChannel) challengeChannel.postMessage({ type: 'CF_CHALLENGE_CLEARED' });
+        } catch (_) {}
+      }
       if (isComposerDraftEditing()) {
-        setPhase('passed');
+        setPhase(reason === 'verified' ? 'passed' : 'idle');
         showTransientNotice('验证完成；检测到草稿编辑中，已跳过自动刷新');
         return;
       }
-      setPhase('passed');
+      setPhase(reason === 'verified' ? 'passed' : 'idle');
       setTimeout(reloadWithLoopGuard, 200);
     } else {
       setPhase('idle');
@@ -449,7 +478,7 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
   function onModalKey(e) {
     if (e.key !== 'Escape') return;
     e.stopPropagation();
-    closeChallengeModal(false);
+    closeChallengeModal('dismiss');
   }
 
   // ----------------------------------------------------------------------- //
@@ -464,42 +493,70 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
   // ----------------------------------------------------------------------- //
   const rawFetch = window.fetch;
 
-  async function probeChallengeEndpoint() {
-    if (state.probePending) return state.probe;
-    state.probePending = true;
-    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = ctl ? setTimeout(() => { try { ctl.abort(); } catch (_) {} }, PROBE_TIMEOUT_MS) : null;
-    try {
-      const resp = await rawFetch.call(window, location.origin + '/challenge', {
-        method: 'GET',
-        credentials: 'include',
-        redirect: 'follow',
-        cache: 'no-store',
-        signal: ctl ? ctl.signal : undefined
-      });
-      const mitigated = String((resp.headers && resp.headers.get('cf-mitigated')) || '').toLowerCase();
-      const active = resp.status === 403 || resp.status === 429 || mitigated.indexOf('challenge') !== -1;
-      if (active) state.sawChallenge = true;
-      // 429 往往是限流而不是真被拦：逐次拉长探测间隔，别自己把自己打成 429。
-      if (resp.status === 429) {
-        state.probeBackoffMs = Math.min(state.probeBackoffMs ? state.probeBackoffMs * 2 : PROBE_INTERVAL_MS * 2, PROBE_BACKOFF_MAX_MS);
-      } else {
-        state.probeBackoffMs = 0;
-      }
-      state.probe = { clear: !active, status: resp.status, mitigated, at: Date.now() };
-      return state.probe;
-    } catch (err) {
-      state.probe = { clear: false, status: 0, mitigated: '', at: Date.now(), error: String(err && err.message || err) };
-      return state.probe;
-    } finally {
-      if (timer) clearTimeout(timer);
-      state.probePending = false;
+  // 探测是全局单例：同一时刻只有一个请求；间隔与 429 退避在这里统一生效，
+  // 所有调用方（主循环、顶层监控、刷新小窗）共用同一套节流。
+  // 每次响应带递增 seq，供“连续两次 clear”按独立响应计数。
+  // gen 是会话代号：关闭/重开弹窗时 +1，旧会话的响应回来直接丢弃。
+  let probeSeq = 0;
+  let probeGen = 0;
+  let probeInFlight = null;
+
+  function probeGap() {
+    return Math.max(PROBE_INTERVAL_MS, state.probeBackoffMs || 0);
+  }
+
+  function probeChallengeEndpoint(force) {
+    if (probeInFlight) return probeInFlight;
+    const now = Date.now();
+    if (!force && state.probe && now - state.probe.at < probeGap()) {
+      return Promise.resolve(state.probe);
     }
+    const gen = probeGen;
+    probeInFlight = (async () => {
+      const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctl ? setTimeout(() => { try { ctl.abort(); } catch (_) {} }, PROBE_TIMEOUT_MS) : null;
+      let result;
+      try {
+        const resp = await rawFetch.call(window, location.origin + '/challenge', {
+          method: 'GET',
+          credentials: 'include',
+          redirect: 'follow',
+          cache: 'no-store',
+          signal: ctl ? ctl.signal : undefined
+        });
+        const mitigated = String((resp.headers && resp.headers.get('cf-mitigated')) || '').toLowerCase();
+        const active = resp.status === 403 || resp.status === 429 || mitigated.indexOf('challenge') !== -1;
+        // 429 往往是限流而不是真被拦：逐次拉长探测间隔，别自己把自己打成 429。
+        if (resp.status === 429) {
+          state.probeBackoffMs = Math.min(state.probeBackoffMs ? state.probeBackoffMs * 2 : PROBE_INTERVAL_MS * 2, PROBE_BACKOFF_MAX_MS);
+        } else {
+          state.probeBackoffMs = 0;
+        }
+        result = { clear: !active, status: resp.status, mitigated, at: Date.now(), seq: ++probeSeq, gen };
+      } catch (err) {
+        result = {
+          clear: false, status: 0, mitigated: '', at: Date.now(), seq: ++probeSeq, gen,
+          error: String(err && err.message || err)
+        };
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (gen === probeGen) {
+        state.probe = result;
+        if (result.status === 403 || result.status === 429 || result.mitigated.indexOf('challenge') !== -1) {
+          state.sawChallenge = true;
+        }
+      }
+      probeInFlight = null;
+      return result;
+    })();
+    return probeInFlight;
   }
 
   // 读 iframe 里实际渲染出的 DOM（同源，可直接读）。
   // 可见文本用 innerText，noscript 与隐藏节点的常驻文案不算数。
   let frameStateCache = { key: '', at: 0, val: null };
+  let frameGen = 0; // 每次刷新/重开小窗 +1，缓存跟着失效
   function readChallengeFrameState() {
     let doc = null;
     let win = null;
@@ -515,7 +572,8 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     if (!href || href === 'about:blank') return { unknown: true };
 
     // innerText 会强制排版，轮询期间每 1.5 秒跑一次太费；同一份文档 1 秒内复用上次结果。
-    const cacheKey = href + '|' + doc.readyState;
+    // 缓存键带上 frameGen，刷新或重开小窗后不会复用上一份文档的结果。
+    const cacheKey = frameGen + '|' + href + '|' + doc.readyState;
     const nowTs = Date.now();
     if (frameStateCache.val && frameStateCache.key === cacheKey && nowTs - frameStateCache.at < 1000) {
       return frameStateCache.val;
@@ -539,13 +597,7 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     const verificationSuccessful = /verification successful|验证成功|已验证成功/.test(visibleText)
       || /verification successful|验证成功/.test(title);
 
-    const has404 = visibleText.indexOf('该页面不存在') !== -1
-      || visibleText.indexOf('页面不存在') !== -1
-      || visibleText.indexOf('找不到页面') !== -1
-      || visibleText.indexOf('take me home') !== -1
-      || visibleText.indexOf("that page doesn't exist") !== -1;
-
-    const result = { hasChallenge, has404, hasCfOpt, verificationSuccessful };
+    const result = { hasChallenge, hasCfOpt, verificationSuccessful };
     frameStateCache = { key: cacheKey, at: nowTs, val: result };
     return result;
   }
@@ -579,22 +631,22 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     if (document.hidden) return;
     const now = Date.now();
 
-    const probeGap = Math.max(PROBE_INTERVAL_MS, state.probeBackoffMs || 0);
-    if (!state.probePending && !state.frameBusy
-        && (!state.probe || now - state.probe.at > probeGap)) {
-      probeChallengeEndpoint();
-    }
+    // 节流与 429 退避都在 probeChallengeEndpoint 里，这里只在允许探测时发起。
+    if (!state.frameBusy) probeChallengeEndpoint();
 
     if (state.openedAt && now - state.openedAt > STALL_MS && state.phase !== 'stalled') {
       setPhase('stalled');
       setStatus('等待超时，可点刷新小窗或手动完成验证');
     }
 
-    const fresh = state.probe && (now - state.probe.at <= PROBE_INTERVAL_MS * 2);
+    // 主动探测结果超过两个探测周期就视为过期；过期后只能靠新鲜的 iframe 自报兜底。
+    const fresh = state.probe && state.probe.gen === probeGen
+      && now - state.probe.at <= Math.max(PROBE_INTERVAL_MS * 2, probeGap() + PROBE_INTERVAL_MS);
     let probe = fresh ? state.probe : null;
-    if (!probe && state.frameReport) {
+    if (!probe && state.frameReport && state.frameReport.gen === frameGen
+        && now - state.frameReport.at <= PROBE_INTERVAL_MS * 2) {
       const s = state.frameReport.status;
-      probe = { clear: !(s === 403 || s === 429), status: s, mitigated: '', at: state.frameReport.at };
+      probe = { clear: !(s === 403 || s === 429), status: s, mitigated: '', at: state.frameReport.at, seq: 0 };
     }
     if (!probe) {
       setStatus('正在检测验证状态…');
@@ -603,7 +655,7 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     if (probe.status === 0) {
       // 探测被挂起：当前文档明显已是正常页面时，别让小窗挡着阅读。
       if (state.openedAt && now - state.openedAt > 12000 && currentDocumentLooksHealthy()) {
-        closeChallengeModal(false);
+        closeChallengeModal('dismiss');
         return;
       }
       setStatus('无法确认验证状态，正在重试…');
@@ -613,7 +665,8 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       // 探测说已放行，但小窗里还挂着旧挑战页（或还压着未完成的 Turnstile）：
       // 先把小窗自己刷一次让它拿到 404/成功页，再判定；最多刷 3 次。
       if (frameStillChallenging()) {
-        state.consecutiveClear = 0;
+        // 小窗里还挂着挑战页就只刷小窗、不计数；不清零已有计数，避免
+        // “探测说放行、小窗还旧”来回抖动时计数永远归零。
         if (state.frameRefreshes < 3 && now - state.lastFrameRefreshAt > 2500) {
           setStatus('验证已通过，正在刷新小窗确认…');
           refreshChallengeFrame();
@@ -622,13 +675,17 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
         }
         return;
       }
-      state.consecutiveClear += 1;
+      // 同一次探测结果只计一次：只有拿到新的响应序号才累加。
+      if (probe.seq && probe.seq > state.lastClearSeq) {
+        state.lastClearSeq = probe.seq;
+        state.consecutiveClear += 1;
+      }
       if (state.consecutiveClear < CLEAR_CONFIRM_COUNT) {
         setStatus('验证通过，确认中…');
         return;
       }
       setStatus('验证通过，正在刷新…');
-      closeChallengeModal(true);
+      closeChallengeModal('verified');
       return;
     }
 
@@ -641,8 +698,8 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     // 小窗挂得太久就收起，别挡住正常阅读。
     if (state.openedAt && now - state.openedAt > 12000 && currentDocumentLooksHealthy()
         && probe.status === 429) {
+      closeChallengeModal('dismiss');
       setPhase('passed');
-      closeChallengeModal(false);
       showTransientNotice('本页已可正常使用，已收起验证小窗');
       return;
     }
@@ -665,12 +722,13 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
   function refreshChallengeFrame() {
     if (!frameEl) return;
     state.frameBusy = true;
-    state.consecutiveClear = 0;
     state.probe = null;
+    state.frameReport = null;
+    frameGen += 1;
     state.frameRefreshes += 1;
     state.lastFrameRefreshAt = Date.now();
-    setTimeout(() => { state.frameBusy = false; }, 8000);
-    probeChallengeEndpoint();
+    setFrameBusyTimer(8000);
+    probeChallengeEndpoint(true);
     try {
       if (frameEl.contentWindow) {
         frameEl.contentWindow.location.reload();
@@ -678,6 +736,20 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       }
     } catch (_) {}
     frameEl.src = location.origin + '/challenge?_=' + Date.now();
+  }
+
+  // frameBusy 的解锁定时器带会话归属：旧的定时器不能把新一次刷新/新弹窗的 busy 清掉。
+  function setFrameBusyTimer(ms) {
+    if (state.frameBusyTimer) clearTimeout(state.frameBusyTimer);
+    const gen = frameGen;
+    state.frameBusyTimer = setTimeout(() => {
+      state.frameBusyTimer = null;
+      if (gen === frameGen && modalEl) state.frameBusy = false;
+    }, ms);
+  }
+  function clearFrameBusyTimer() {
+    if (state.frameBusyTimer) clearTimeout(state.frameBusyTimer);
+    state.frameBusyTimer = null;
   }
 
   // ----------------------------------------------------------------------- //
@@ -693,11 +765,14 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     state.openedAt = Date.now();
     state.sawChallenge = false;
     state.probe = null;
-    state.probePending = false;
+    state.frameReport = null;
     state.frameBusy = true;
     state.consecutiveClear = 0;
+    state.lastClearSeq = 0;
     state.frameRefreshes = 0;
     state.lastFrameRefreshAt = 0;
+    frameGen += 1;
+    probeGen += 1;
     setPhase('challenging');
 
     hostEl = document.createElement('div');
@@ -711,28 +786,32 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
 
     statusEl = h('span', { class: 'bld-modal__status' }, '检测中…');
 
+    const openGen = frameGen;
     frameEl = h('iframe', {
       src: location.origin + '/challenge',
       referrerpolicy: 'origin',
       title: 'Cloudflare 验证'
     });
     frameEl.addEventListener('load', () => {
+      if (frameGen !== openGen) return;
       state.frameBusy = false;
-      state.frameLoadedAt = Date.now();
+      clearFrameBusyTimer();
       // 挑战挂件是加载完才由 JS 画出来的，load 当下就判会把正在渲染的盾误判成没盾。
-      setTimeout(() => evaluateChallengeFrame(), FRAME_LOAD_SETTLE_MS);
+      setTimeout(() => { if (frameGen === openGen) evaluateChallengeFrame(); }, FRAME_LOAD_SETTLE_MS);
     });
     frameEl.addEventListener('error', () => {
+      if (frameGen !== openGen) return;
       state.frameBusy = false;
+      clearFrameBusyTimer();
       setStatus('小窗加载失败，点刷新重试');
     });
     // iframe 的 load 在某些情况下不触发（被 CSP/扩展拦掉），不能让它把
     // frameBusy 永远钉在 true 上，否则探测和判定都停摆。
-    setTimeout(() => { if (modalEl) state.frameBusy = false; }, 6000);
+    setFrameBusyTimer(6000);
 
     backdropEl = h('div', {
       class: 'bld-modal__backdrop',
-      onclick: () => closeChallengeModal(false)
+      onclick: () => closeChallengeModal('dismiss')
     });
 
     // DOM 顺序照 d-modal：backdrop 在前，container 在后，否则黑纱会盖在弹窗上。
@@ -766,7 +845,7 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
               type: 'button',
               title: '关闭',
               'aria-label': '关闭',
-              onclick: () => closeChallengeModal(false),
+              onclick: () => closeChallengeModal('dismiss'),
               html: ICON_XMARK
             })
           )
@@ -777,7 +856,7 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
           h('button', {
             class: 'bld-link-btn',
             type: 'button',
-            onclick: () => closeChallengeModal(true)
+            onclick: () => closeChallengeModal('skip')
           }, '强制跳过')
         )
       )
@@ -793,22 +872,27 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       if (closeBtn) { try { closeBtn.focus({ preventScroll: true }); } catch (_) {} }
     });
 
-    probeChallengeEndpoint();
+    probeChallengeEndpoint(true);
     if (checkTimer) clearInterval(checkTimer);
     checkTimer = setInterval(() => evaluateChallengeFrame(), EVAL_INTERVAL_MS);
 
     markDom('bldCfModal', source || 'hook');
   }
 
-  // 接收同源 /challenge iframe 发来的状态消息
+  // 接收同源 /challenge iframe 发来的状态消息。
+  // 只认当前小窗 iframe 这个窗口发来的消息，且要求版本号一致，别的同源窗口
+  // （帖子里的 embed、其它标签页的弹窗）发的消息一律忽略。
   window.addEventListener('message', (ev) => {
     if (ev.origin !== location.origin) return;
+    if (!frameEl || ev.source !== frameEl.contentWindow) return;
     const data = ev.data;
     if (!data || !data.__bldCfFrame) return;
+    if (data.version !== VERSION) return;
     if (typeof data.status === 'number' && data.status > 0) {
-      // iframe 自报的导航状态只做傅底：它看不到响应头，不能覆盖真实
+      // iframe 自报的导航状态只做兜底：它看不到响应头，不能覆盖真实
       // 探测结果，否则 /challenge 已 404 放行时会被它反复写回 clear=false。
-      state.frameReport = { status: data.status, at: Date.now() };
+      // 带 frameGen 标记，刷新小窗后旧文档的消息作废。
+      state.frameReport = { status: data.status, at: Date.now(), gen: frameGen };
     }
     if (modalEl) evaluateChallengeFrame();
   });
@@ -821,7 +905,7 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       // 顶层全页盾时不要弹窗盖住 Cloudflare 自己的验证组件。
       return;
     }
-    openChallengeModal(source);
+    requestOpen(source);
     try {
       if (challengeChannel) challengeChannel.postMessage({ type: 'CF_CHALLENGE_NEEDED' });
     } catch (_) {}
@@ -850,13 +934,16 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
     const hasMitigatedChallenge = mitigated.indexOf('challenge') !== -1;
 
     // 过盾小窗自己的 /challenge 请求：转给小窗状态处理器，不触发新弹窗。
+    // 这条路径同样带 seq / gen，和主动探测共用“连续两次 clear”的计数逻辑。
     if (isChallengeUrl(reqUrl)) {
       if (typeof status === 'number' && status > 0) {
         state.probe = {
           clear: !(status === 403 || status === 429 || hasMitigatedChallenge),
           status,
           mitigated: hasMitigatedChallenge ? 'challenge' : '',
-          at: Date.now()
+          at: Date.now(),
+          seq: ++probeSeq,
+          gen: probeGen
         };
       }
       if (hasMitigatedChallenge || status === 403 || status === 429) state.sawChallenge = true;
@@ -953,10 +1040,14 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
       if (successText && !state.topLevelSuccessAt) state.topLevelSuccessAt = Date.now();
 
       const probe = await probeChallengeEndpoint();
-      if (!probe || !probe.clear) { state.consecutiveClear = 0; return; }
-      // 要连续两次 clear，且页面要么已经显示成功、要么已经卡在挑战页很久，
-      // 才帮它刷新一次，避免和 Cloudflare 自己的跳转抢跑。
-      state.consecutiveClear += 1;
+      if (!probe || !probe.clear) { state.consecutiveClear = 0; state.lastClearSeq = 0; return; }
+      // 要连续两次独立的 clear（按响应序号去重，同一次结果不重复计数），
+      // 且页面要么已经显示成功、要么已经卡在挑战页很久，才帮它刷新一次，
+      // 避免和 Cloudflare 自己的跳转抢跑。
+      if (probe.seq && probe.seq > state.lastClearSeq) {
+        state.lastClearSeq = probe.seq;
+        state.consecutiveClear += 1;
+      }
       if (state.consecutiveClear < 2) return;
       if (!successText && !state.topLevelSuccessAt && Date.now() - state.topLevelStartedAt < 8000) return;
       state.topLevelChallenge = false;
@@ -1035,8 +1126,12 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
   // ----------------------------------------------------------------------- //
   // 调试接口：页面主世界可直接读（验证脚本状态用，不影响业务逻辑）
   // ----------------------------------------------------------------------- //
+  // 页面主世界只拿到只读接口：version 与 state()。
+  // 会改动状态的操作（探测、开关弹窗、触发评估）默认不暴露，页面脚本无法借它
+  // 刷刷新或放大请求频率；排查问题时在页面脚本之前设 window.__bldCfEnableDebug = true
+  // 即可打开（document-start 阶段执行，普通页面脚本抢不到这个时机）。
   try {
-    window.__bldCf = {
+    const api = {
       version: VERSION,
       state: () => ({
         phase: state.phase,
@@ -1045,12 +1140,15 @@ html.bld-modal-open { overflow: hidden; scrollbar-gutter: stable; }
         probe: state.probe,
         modalOpen: !!modalEl,
         hooksInstalled: state.hooksInstalled
-      }),
-      probe: probeChallengeEndpoint,
-      open: () => openChallengeModal('debug'),
-      close: (reload) => closeChallengeModal(!!reload),
-      evaluate: evaluateChallengeFrame
+      })
     };
+    if (window.__bldCfEnableDebug === true) {
+      api.probe = () => probeChallengeEndpoint(true);
+      api.open = () => openChallengeModal('debug');
+      api.close = (reload) => closeChallengeModal(reload ? 'skip' : 'dismiss');
+      api.evaluate = evaluateChallengeFrame;
+    }
+    window.__bldCf = api;
   } catch (_) {}
 
   markDom('bldCfHook', 'ready');

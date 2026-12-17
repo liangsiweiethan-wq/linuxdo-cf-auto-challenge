@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.4.1
+
+审阅后修复（GLM 审阅 findings）：
+
+- “连续两次 clear”改为按探测序号去重：同一次 404 响应只计一次，必须拿到新的响应才算第二次（修复 S1 类误放行）。
+- 探测节流、429 指数退避、在途请求复用统一收进 `probeChallengeEndpoint()`，主循环、顶层监控、刷新小窗共用一套；顶层监控不再绕过退避。
+- 引入 `probeGen` / `frameGen` 会话代号：关闭或重开小窗后，旧会话仍在飞的响应、旧 iframe 发来的 `postMessage` 一律丢弃，不再覆盖新状态。
+- `postMessage` 校验 `ev.source === frameEl.contentWindow` 与版本号；`frameReport` 带有效期，刷新/重开/关闭时清空。
+- 后台标签页限制覆盖所有入口：新增 `requestOpen()`，隐藏状态下任何来源（fetch 钩子、XHR、广播）都只挂起，切回前台再开。
+- 脚本级幂等：入口 `window.__bldCfLoaded` 标记，重复注入直接退出，不再产生第二份状态机和重复弹窗。
+- `frameBusy` 解锁定时器带会话归属并在关闭/刷新时清理，旧定时器不会提前解锁新会话。
+- `closeChallengeModal(reason)` 区分 `verified` / `skip` / `dismiss`，只有确认过盾才广播 `CF_CHALLENGE_CLEARED`；“强制跳过”不再让其它标签页误以为已验证。
+- `window.__bldCf` 只保留只读接口（`version`、`state()`）；会改状态的操作需在页面脚本之前设 `window.__bldCfEnableDebug = true` 才暴露。
+- 429 健康页自收后 `phase` 保持 `passed`，不再被随后的关闭流程覆写成 `idle`。
+- iframe DOM 读取缓存键加入 `frameGen`；删除未使用的 `frameLoadedAt`、`has404` 与错字注释。
+- 测试从 23 项扩到 28 项，新增：单次 clear 不重复计数、隐藏标签页 fetch 触发不弹窗、重复注入只留一个弹窗、伪造 frame 消息被忽略。
+
 ## 1.4.0
 
 - `/challenge` 返回 429 时对探测间隔做指数退避（上限 30 秒），不再自己把端点打到限流；非 429 时清零。

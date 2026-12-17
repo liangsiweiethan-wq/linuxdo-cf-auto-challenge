@@ -2,7 +2,7 @@
 
 Tampermonkey 用户脚本：在 linux.do 及其子站上监听 Cloudflare 挑战响应，弹出同源 `/challenge` 小窗完成验证，验证通过后自动收起并刷新页面。
 
-- 当前版本：`1.4.0`
+- 当前版本：`1.4.1`
 - 适用站点：`https://linux.do/*`、`https://*.linux.do/*`
 - 运行环境：Tampermonkey（`@run-at document-start`，`@grant none`）
 
@@ -57,11 +57,18 @@ Tampermonkey 用户脚本：在 linux.do 及其子站上监听 Cloudflare 挑战
 脚本在页面主世界暴露 `window.__bldCf`：
 
 ```js
-window.__bldCf.version            // '1.4.0'
+window.__bldCf.version            // '1.4.1'
 window.__bldCf.state()            // { phase, probe, modalOpen, hooksInstalled, ... }
+```
+
+默认只暴露只读接口。需要手动探测、开关小窗时，在页面脚本之前打开调试开关：
+
+```js
+window.__bldCfEnableDebug = true  // document-start 阶段设置
 window.__bldCf.probe()            // 立刻探测一次 /challenge，返回 { clear, status, mitigated }
 window.__bldCf.open()             // 手动打开小窗
 window.__bldCf.close(false)       // 关闭小窗，不刷新
+window.__bldCf.evaluate()         // 立刻跑一次状态判定
 ```
 
 DOM 上的运行标记（跨 JS 世界可读）：
@@ -79,7 +86,7 @@ npx playwright install chromium
 npm test
 ```
 
-`tests/e2e.mjs` 用 Playwright 拦截 `https://linux.do/**` 模拟 Cloudflare 挑战，覆盖 13 个场景：403 触发与放行刷新、持续挑战不刷新、顶层全页盾不弹窗、草稿保护、404 内嵌 Turnstile 不提前收尾、随机 class 挑战页识别、顶层放行后自动刷回、顶层不放行不刷新、非目标主机不受影响、429 自收与退避、后台标签页不抢弹窗、正常页 Turnstile 组件不误判。
+`tests/e2e.mjs` 用 Playwright 拦截 `https://linux.do/**` 模拟 Cloudflare 挑战，覆盖 17 个场景（28 项断言）：403 触发与放行刷新、持续挑战不刷新、顶层全页盾不弹窗、草稿保护、404 内嵌 Turnstile 不提前收尾、随机 class 挑战页识别、顶层放行后自动刷回、顶层不放行不刷新、非目标主机不受影响、429 自收与退避、后台标签页不抢弹窗、正常页 Turnstile 组件不误判、单次 clear 不重复计数、隐藏标签页 fetch 触发不弹窗、重复注入只留一个弹窗、伪造 frame 消息被忽略。
 
 环境变量：
 

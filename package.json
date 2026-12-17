@@ -1,6 +1,6 @@
 {
   "name": "linuxdo-cf-auto-challenge",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "description": "Tampermonkey userscript: detect Cloudflare challenges on linux.do via cf-mitigated headers and clear them in a same-origin /challenge iframe.",
   "type": "module",
