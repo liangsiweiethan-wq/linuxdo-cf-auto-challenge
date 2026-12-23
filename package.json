@@ -3,6 +3,15 @@
   "version": "1.4.2",
   "private": true,
   "description": "Tampermonkey userscript: detect Cloudflare challenges on linux.do via cf-mitigated headers and clear them in a same-origin /challenge iframe.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/liangsiweiethan-wq/linuxdo-cf-auto-challenge.git"
+  },
+  "homepage": "https://github.com/liangsiweiethan-wq/linuxdo-cf-auto-challenge#readme",
+  "bugs": {
+    "url": "https://github.com/liangsiweiethan-wq/linuxdo-cf-auto-challenge/issues"
+  },
   "type": "module",
   "scripts": {
     "test": "node tests/e2e.mjs",
@@ -12,6 +21,6 @@
     "playwright": "^1.49.0"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   }
 }
